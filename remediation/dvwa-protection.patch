@@ -1,0 +1,357 @@
+--- /dev/null
++++ b/dvwa/includes/rgrSafe.inc.php
+@@ -0,0 +1,63 @@
++<?php
++
++function rgrHtmlText(string $value): string {
++    return htmlspecialchars($value, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
++}
++
++function rgrPositiveId($value): ?int {
++    if (!is_string($value) || !ctype_digit($value)) return null;
++    $digits = ltrim($value, '0');
++    $id = filter_var($digits, FILTER_VALIDATE_INT, [
++        'options' => ['min_range' => 1, 'max_range' => 2147483647]
++    ]);
++    return $id === false ? null : $id;
++}
++
++function rgrFindUser(int $id, string $driver): ?array {
++    $sql = 'SELECT first_name, last_name FROM users WHERE user_id = ?';
++    if ($driver === SQLITE) {
++        $statement = $GLOBALS['sqlite_db_connection']->prepare($sql);
++        if (!$statement || !$statement->bindValue(1, $id, SQLITE3_INTEGER)) {
++            throw new RuntimeException('Cannot prepare user lookup.');
++        }
++        try {
++            $result = $statement->execute();
++            if (!$result) throw new RuntimeException('Cannot look up user.');
++            $row = $result->fetchArray(SQLITE3_NUM);
++            $result->finalize();
++            return $row === false ? null : $row;
++        } finally {
++            $statement->close();
++        }
++    }
++    if ($driver !== MYSQL) throw new RuntimeException('Unknown database.');
++    $statement = $GLOBALS['___mysqli_ston']->prepare($sql);
++    if (!$statement) throw new RuntimeException('Cannot prepare user lookup.');
++    try {
++        if (!$statement->bind_param('i', $id) || !$statement->execute()
++            || !$statement->bind_result($first, $last)) {
++            throw new RuntimeException('Cannot look up user.');
++        }
++        $fetched = $statement->fetch();
++        if ($fetched === false) throw new RuntimeException('Cannot read result.');
++        return $fetched === null ? null : [$first, $last];
++    } finally {
++        $statement->close();
++    }
++}
++
++function rgrGuestRow(string $name, string $comment): string {
++    return '<div id="guestbook_comments">Name: ' . rgrHtmlText($name)
++        . '<br />Message: ' . rgrHtmlText($comment) . '<br /></div>' . PHP_EOL;
++}
++
++function rgrLanguageOptions($requested): string {
++    $languages = ['English', 'French', 'Spanish', 'German'];
++    $selected = in_array($requested, $languages, true) ? $requested : 'English';
++    $html = '';
++    foreach ($languages as $language) {
++        $attribute = $language === $selected ? ' selected' : '';
++        $html .= "<option value=\"{$language}\"{$attribute}>{$language}</option>";
++    }
++    return $html;
++}
+--- a/vulnerabilities/sqli/source/low.php
++++ b/vulnerabilities/sqli/source/low.php
+@@ -1,56 +1,21 @@
+ <?php
++require_once DVWA_WEB_PAGE_TO_ROOT . 'dvwa/includes/rgrSafe.inc.php';
+ 
+-if( isset( $_REQUEST[ 'Submit' ] ) ) {
+-	// Get input
+-	$id = $_REQUEST[ 'id' ];
+-
+-	switch ($_DVWA['SQLI_DB']) {
+-		case MYSQL:
+-			// Check database
+-			$query  = "SELECT first_name, last_name FROM users WHERE user_id = '$id';";
+-			$result = mysqli_query($GLOBALS["___mysqli_ston"],  $query ) or die( '<pre>' . ((is_object($GLOBALS["___mysqli_ston"])) ? mysqli_error($GLOBALS["___mysqli_ston"]) : (($___mysqli_res = mysqli_connect_error()) ? $___mysqli_res : false)) . '</pre>' );
+-
+-			// Get results
+-			while( $row = mysqli_fetch_assoc( $result ) ) {
+-				// Get values
+-				$first = $row["first_name"];
+-				$last  = $row["last_name"];
+-
+-				// Feedback for end user
+-				$html .= "<pre>ID: {$id}<br />First name: {$first}<br />Surname: {$last}</pre>";
+-			}
+-
+-			mysqli_close($GLOBALS["___mysqli_ston"]);
+-			break;
+-		case SQLITE:
+-			global $sqlite_db_connection;
+-
+-			#$sqlite_db_connection = new SQLite3($_DVWA['SQLITE_DB']);
+-			#$sqlite_db_connection->enableExceptions(true);
+-
+-			$query  = "SELECT first_name, last_name FROM users WHERE user_id = '$id';";
+-			#print $query;
+-			try {
+-				$results = $sqlite_db_connection->query($query);
+-			} catch (Exception $e) {
+-				echo 'Caught exception: ' . $e->getMessage();
+-				exit();
+-			}
+-
+-			if ($results) {
+-				while ($row = $results->fetchArray()) {
+-					// Get values
+-					$first = $row["first_name"];
+-					$last  = $row["last_name"];
+-
+-					// Feedback for end user
+-					$html .= "<pre>ID: {$id}<br />First name: {$first}<br />Surname: {$last}</pre>";
+-				}
+-			} else {
+-				echo "Error in fetch ".$sqlite_db->lastErrorMsg();
+-			}
+-			break;
+-	} 
++if (isset($_GET['Submit'])) {
++    $id = rgrPositiveId($_GET['id'] ?? null);
++    if ($id === null) {
++        http_response_code(400);
++        $html .= '<pre>Enter a positive integer.</pre>';
++        return;
++    }
++    try {
++        $row = rgrFindUser($id, $_DVWA['SQLI_DB']);
++        if ($row !== null) {
++            $html .= "<pre>ID: {$id}<br />First name: " . rgrHtmlText($row[0])
++                . '<br />Surname: ' . rgrHtmlText($row[1]) . '</pre>';
++        }
++    } catch (Exception $e) {
++        http_response_code(500);
++        $html .= '<pre>Lookup temporarily unavailable.</pre>';
++    }
+ }
+-
+-?>
+--- a/vulnerabilities/sqli_blind/source/low.php
++++ b/vulnerabilities/sqli_blind/source/low.php
+@@ -1,57 +1,23 @@
+ <?php
++require_once DVWA_WEB_PAGE_TO_ROOT . 'dvwa/includes/rgrSafe.inc.php';
+ 
+-if( isset( $_GET[ 'Submit' ] ) ) {
+-	// Get input
+-	$id = $_GET[ 'id' ];
+-	$exists = false;
+-
+-	switch ($_DVWA['SQLI_DB']) {
+-		case MYSQL:
+-			// Check database
+-			$query  = "SELECT first_name, last_name FROM users WHERE user_id = '$id';";
+-			try {
+-				$result = mysqli_query($GLOBALS["___mysqli_ston"],  $query ); // Removed 'or die' to suppress mysql errors
+-			} catch (Exception $e) {
+-				print "There was an error.";
+-				exit;
+-			}
+-
+-			$exists = false;
+-			if ($result !== false) {
+-				try {
+-					$exists = (mysqli_num_rows( $result ) > 0);
+-				} catch(Exception $e) {
+-					$exists = false;
+-				}
+-			}
+-			((is_null($___mysqli_res = mysqli_close($GLOBALS["___mysqli_ston"]))) ? false : $___mysqli_res);
+-			break;
+-		case SQLITE:
+-			global $sqlite_db_connection;
+-
+-			$query  = "SELECT first_name, last_name FROM users WHERE user_id = '$id';";
+-			try {
+-				$results = $sqlite_db_connection->query($query);
+-				$row = $results->fetchArray();
+-				$exists = $row !== false;
+-			} catch(Exception $e) {
+-				$exists = false;
+-			}
+-
+-			break;
+-	}
+-
+-	if ($exists) {
+-		// Feedback for end user
+-		$html .= '<pre>User ID exists in the database.</pre>';
+-	} else {
+-		// User wasn't found, so the page wasn't!
+-		header( $_SERVER[ 'SERVER_PROTOCOL' ] . ' 404 Not Found' );
+-
+-		// Feedback for end user
+-		$html .= '<pre>User ID is MISSING from the database.</pre>';
+-	}
+-
++if (isset($_GET['Submit'])) {
++    $id = rgrPositiveId($_GET['id'] ?? null);
++    if ($id === null) {
++        http_response_code(400);
++        $html .= '<pre>Enter a positive integer.</pre>';
++        return;
++    }
++    try {
++        $row = rgrFindUser($id, $_DVWA['SQLI_DB']);
++        if ($row !== null) {
++            $html .= '<pre>User ID exists in the database.</pre>';
++        } else {
++            http_response_code(404);
++            $html .= '<pre>User ID is MISSING from the database.</pre>';
++        }
++    } catch (Exception $e) {
++        http_response_code(500);
++        $html .= '<pre>Lookup temporarily unavailable.</pre>';
++    }
+ }
+-
+-?>
+--- a/vulnerabilities/xss_r/source/low.php
++++ b/vulnerabilities/xss_r/source/low.php
+@@ -1,11 +1,7 @@
+ <?php
++require_once DVWA_WEB_PAGE_TO_ROOT . 'dvwa/includes/rgrSafe.inc.php';
+ 
+-header ("X-XSS-Protection: 0");
+-
+-// Is there any input?
+-if( array_key_exists( "name", $_GET ) && $_GET[ 'name' ] != NULL ) {
+-	// Feedback for end user
+-	$html .= '<pre>Hello ' . $_GET[ 'name' ] . '</pre>';
++$name = $_GET['name'] ?? '';
++if (is_string($name) && $name !== '') {
++    $html .= '<pre>Hello ' . rgrHtmlText($name) . '</pre>';
+ }
+-
+-?>
+--- a/vulnerabilities/xss_s/source/low.php
++++ b/vulnerabilities/xss_s/source/low.php
+@@ -1,22 +1,30 @@
+ <?php
+ 
+-if( isset( $_POST[ 'btnSign' ] ) ) {
+-	// Get input
+-	$message = trim( $_POST[ 'mtxMessage' ] );
+-	$name    = trim( $_POST[ 'txtName' ] );
+-
+-	// Sanitize message input
+-	$message = stripslashes( $message );
+-	$message = ((isset($GLOBALS["___mysqli_ston"]) && is_object($GLOBALS["___mysqli_ston"])) ? mysqli_real_escape_string($GLOBALS["___mysqli_ston"],  $message ) : ((trigger_error("[MySQLConverterToo] Fix the mysql_escape_string() call! This code does not work.", E_USER_ERROR)) ? "" : ""));
+-
+-	// Sanitize name input
+-	$name = ((isset($GLOBALS["___mysqli_ston"]) && is_object($GLOBALS["___mysqli_ston"])) ? mysqli_real_escape_string($GLOBALS["___mysqli_ston"],  $name ) : ((trigger_error("[MySQLConverterToo] Fix the mysql_escape_string() call! This code does not work.", E_USER_ERROR)) ? "" : ""));
+-
+-	// Update database
+-	$query  = "INSERT INTO guestbook ( comment, name ) VALUES ( '$message', '$name' );";
+-	$result = mysqli_query($GLOBALS["___mysqli_ston"],  $query ) or die( '<pre>' . ((is_object($GLOBALS["___mysqli_ston"])) ? mysqli_error($GLOBALS["___mysqli_ston"]) : (($___mysqli_res = mysqli_connect_error()) ? $___mysqli_res : false)) . '</pre>' );
+-
+-	//mysql_close();
++if (isset($_POST['btnSign'])) {
++    $name = $_POST['txtName'] ?? null;
++    $message = $_POST['mtxMessage'] ?? null;
++    if (!is_string($name) || !is_string($message)
++        || trim($name) === '' || trim($message) === '') {
++        http_response_code(400);
++        $html .= '<pre>Enter a name and a message.</pre>';
++        return;
++    }
++    $name = trim($name);
++    $message = trim($message);
++    try {
++        $statement = $GLOBALS['___mysqli_ston']->prepare(
++            'INSERT INTO guestbook (comment, name) VALUES (?, ?)'
++        );
++        if (!$statement) throw new RuntimeException('Cannot prepare entry.');
++        try {
++            if (!$statement->bind_param('ss', $message, $name) || !$statement->execute()) {
++                throw new RuntimeException('Cannot save entry.');
++            }
++        } finally {
++            $statement->close();
++        }
++    } catch (Exception $e) {
++        http_response_code(500);
++        $html .= '<pre>Cannot save entry.</pre>';
++    }
+ }
+-
+-?>
+--- a/dvwa/includes/dvwaPage.inc.php
++++ b/dvwa/includes/dvwaPage.inc.php
+@@ -606,6 +606,7 @@
+ }
+ 
+ // XSS Stored guestbook function --
++require_once __DIR__ . '/rgrSafe.inc.php';
+ function dvwaGuestbook() {
+ 	$query  = "SELECT name, comment FROM guestbook";
+ 	$result = mysqli_query($GLOBALS["___mysqli_ston"],  $query );
+@@ -613,16 +614,7 @@
+ 	$guestbook = '';
+ 
+ 	while( $row = mysqli_fetch_row( $result ) ) {
+-		if( dvwaSecurityLevelGet() == 'impossible' ) {
+-			$name    = htmlspecialchars( $row[0] );
+-			$comment = htmlspecialchars( $row[1] );
+-		}
+-		else {
+-			$name    = $row[0];
+-			$comment = $row[1];
+-		}
+-
+-		$guestbook .= "<div id=\"guestbook_comments\">Name: {$name}<br />" . "Message: {$comment}<br /></div>\n";
++		$guestbook .= rgrGuestRow((string)$row[0], (string)$row[1]);
+ 	}
+ 	return $guestbook;
+ }
+--- a/vulnerabilities/xss_d/index.php
++++ b/vulnerabilities/xss_d/index.php
+@@ -31,11 +31,8 @@
+ 
+ require_once DVWA_WEB_PAGE_TO_ROOT . "vulnerabilities/xss_d/source/{$vulnerabilityFile}";
+ 
+-# For the impossible level, don't decode the querystring
+-$decodeURI = "decodeURI";
+-if ($vulnerabilityFile == 'impossible.php') {
+-	$decodeURI = "";
+-}
++require_once DVWA_WEB_PAGE_TO_ROOT . 'dvwa/includes/rgrSafe.inc.php';
++$options = rgrLanguageOptions($_GET['default'] ?? null);
+ 
+ $page[ 'body' ] = <<<EOF
+ <div class="body_padded">
+@@ -47,18 +44,7 @@
+ 
+ 		<form name="XSS" method="GET">
+ 			<select name="default">
+-				<script>
+-					if (document.location.href.indexOf("default=") >= 0) {
+-						var lang = document.location.href.substring(document.location.href.indexOf("default=")+8);
+-						document.write("<option value='" + lang + "'>" + $decodeURI(lang) + "</option>");
+-						document.write("<option value='' disabled='disabled'>----</option>");
+-					}
+-					    
+-					document.write("<option value='English'>English</option>");
+-					document.write("<option value='French'>French</option>");
+-					document.write("<option value='Spanish'>Spanish</option>");
+-					document.write("<option value='German'>German</option>");
+-				</script>
++				{$options}
+ 			</select>
+ 			<input type="submit" value="Select" />
+ 		</form>
